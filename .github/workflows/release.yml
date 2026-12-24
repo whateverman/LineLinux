@@ -1,0 +1,49 @@
+name: Draft Linux release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Match the tag to the application version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected v$version"; exit 1; }
+      - name: Install build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y aspell aspell-en desktop-file-utils xz-utils
+          echo "LINE_BROWSER=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Test and package
+        run: |
+          npm ci --ignore-scripts
+          npm test
+          npm run build
+      - name: Verify packaged application
+        run: |
+          cd dist
+          sha256sum --check *.deb.sha256
+          dpkg-deb --extract *.deb "$RUNNER_TEMP/line-check"
+          app="$RUNNER_TEMP/line-check/usr/lib/line-linux"
+          test "v$("$app/node" "$app/main.js" --version)" = "$GITHUB_REF_NAME"
+      - name: Attach the installer and checksum to a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --draft --title "LINE Linux $GITHUB_REF_NAME" \
+            --generate-notes dist/*.deb dist/*.deb.sha256

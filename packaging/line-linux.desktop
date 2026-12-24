@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=LINE Linux
+Comment=Unofficial LINE desktop client
+Exec=/usr/bin/line-linux
+Icon=/usr/lib/line-linux/ui/line.png
+StartupWMClass=brave-127.0.0.1__linelinux-Default
+Terminal=false
+Categories=Network;InstantMessaging;
+Actions=Quit;
+
+[Desktop Action Quit]
+Name=Quit LINE Linux
+Exec=/usr/bin/line-linux --quit
