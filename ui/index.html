@@ -53,6 +53,7 @@
     </symbol>
     <symbol id="send" viewBox="0 0 24 24"><path d="m3 3 19 9-19 9 3-9zM6 12h15" /></symbol>
     <symbol id="logout" viewBox="0 0 24 24"><path d="M11 3H4v18h7m5-14 5 5-5 5m5-5H9" /></symbol>
+    <symbol id="close-icon" viewBox="0 0 24 24"><path d="M5 5l14 14M19 5 5 19" /></symbol>
     <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 6M20 4v6h-6" /></symbol>
     <symbol id="lock" viewBox="0 0 24 24">
       <rect x="5" y="10" width="14" height="11" rx="2" />
@@ -95,6 +96,10 @@
         <p>Waiting for verification…</p>
       </div>
       <p id="error" role="alert"></p>
+      <div id="resumeActions" hidden>
+        <button class="primary" id="retryLogin">Retry</button>
+        <button id="forget">Forget saved session</button>
+      </div>
     </section>
   </main>
   <main id="desktop" hidden>
@@ -114,6 +119,7 @@
       </button>
     </nav>
     <aside>
+      <p id="saveWarning" role="status" hidden>Session save failed. Unlock your keyring before quitting.</p>
       <header>
         <h2 id="sectionTitle">Chats</h2>
         <span id="count"></span>
@@ -133,13 +139,19 @@
     <article>
       <header>
         <div id="chatPhoto"></div>
-        <h3 id="title"></h3>
+        <div id="chatHeading">
+          <h3 id="title"></h3>
+          <small id="presence" role="status" hidden></small>
+        </div>
         <button id="muteChat" hidden></button>
         <button id="find" title="Search messages">
           <svg><use href="#search" /></svg>
         </button>
         <button id="refresh" title="Refresh recent messages">
           <svg><use href="#refresh-icon" /></svg>
+        </button>
+        <button id="closeChat" title="Close chat · Esc" aria-label="Close chat" hidden>
+          <svg><use href="#close-icon" /></svg>
         </button>
       </header>
       <input id="query" type="search" hidden placeholder="Find a message in this chat" />
@@ -189,6 +201,9 @@
           <span></span><label><input type="checkbox" id="asFile" /> Send as file</label
           ><button id="remove" title="Remove">×</button>
         </div>
+        <div id="reply" hidden>
+          <span></span><button id="cancelReply" aria-label="Cancel reply">×</button>
+        </div>
         <div id="writing">
           <div id="spellMarks" aria-hidden="true"></div>
           <textarea
@@ -224,6 +239,7 @@
     </article>
   </main>
   <div id="spellMenu" popover aria-label="Spelling suggestions" role="group"></div>
+  <div id="reactionMenu" popover role="group" aria-label="Message reactions"></div>
   <div id="chatMenu" popover>
     <button id="toggleMute"></button>
   </div>
@@ -234,6 +250,7 @@
       Dark mode
       <input type="checkbox" role="switch" id="darkMode" />
     </label>
+    <label id="startupLabel" hidden>Start at login<input type="checkbox" role="switch" id="autostart" /></label>
     <p id="themeError" role="status"></p>
     <div id="accountSettings" hidden>
       <button id="menuAlerts">

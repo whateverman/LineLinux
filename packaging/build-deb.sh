@@ -21,8 +21,8 @@ install -d "$root/DEBIAN" "$root/usr/bin" "$docs" "$app/ui" "$app/samples" dist
 
 # Only package known runtime files, even in a checkout with local files or credentials.
 install -m644 package.json package-lock.json main.js server.js line.js login.js sync.js \
-  receipts.js spell.js tray.js notifications.js notification-sender.js "$app/"
-install -m644 ui/{index.html,app.js,expressions.js,spelling.js,style.css,line.png} "$app/ui/"
+  cache.js autostart.js session-store.js keyring.py receipts.js spell.js tray.js notifications.js notification-sender.js "$app/"
+install -m644 ui/{index.html,app.js,links.js,reactions.js,expressions.js,spelling.js,style.css,line.png} "$app/ui/"
 install -m644 samples/{bars.png,check.txt,motion.mp4} "$app/samples/"
 (cd "$app" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
 [[ ! -e "$app/node_modules/playwright" ]] || fail 'Unexpected development dependency.'
@@ -62,7 +62,7 @@ Architecture: amd64
 Maintainer: Dobry Todorov <whateverman@users.noreply.github.com>
 Homepage: https://github.com/whateverman/LineLinux
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
-Depends: libc6 (>= 2.28), libstdc++6, libgcc-s1, gjs (>= 1.80), gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, brave-browser | google-chrome-stable | chromium | chromium-browser
+Depends: util-linux, xdg-utils, python3, python3-gi, gir1.2-secret-1, gnome-keyring, libc6 (>= 2.28), libstdc++6, libgcc-s1, gjs (>= 1.80), gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1, brave-browser | google-chrome-stable | chromium | chromium-browser
 Recommends: aspell, aspell-en, fonts-noto-core, fonts-noto-color-emoji
 Description: Unofficial LINE desktop client for Linux
  Chat with LINE contacts and groups using a local Node.js backend and

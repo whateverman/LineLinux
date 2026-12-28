@@ -2,10 +2,26 @@ import { Client } from '@evex-dev/linejs'
 import { BaseClient } from '@evex-dev/linejs/base'
 import { enums } from '@evex-dev/linejs-types'
 
+function loginBase(init) {
+  const base = new BaseClient(init)
+  // LINEJS reports x-line-next-access via an event without updating
+  // base.authToken. Capture rotations even during the first profile call.
+  base.on('update:authtoken', (token) => {
+    if (typeof token === 'string' && token) base.authToken = token
+  })
+  return base
+}
+
+export async function resumeLogin(credential, init) {
+  const base = loginBase(init)
+  await base.loginProcess.login({ authToken: credential })
+  return new Client(base)
+}
+
 // LINEJS log events include raw credentials and key material. Only use known
 // operation names to track progress. Never pass through messages or payloads.
 export async function emailLogin({ email, password, pincode, onPincodeRequest }, init, progress) {
-  const base = new BaseClient(init)
+  const base = loginBase(init)
   let challenged = false
   const onPin = (pin) => {
     challenged = true

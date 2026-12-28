@@ -217,23 +217,31 @@ test('a receipt only covers the latest displayed message and never erases newer 
   await session.close()
 })
 
-test('desktop totals follow unread messages without an open window or banners', async () => {
+test('desktop counter ignores existing unread chats and clears on app focus', async () => {
   const { session, client, raw } = example()
   const counts = []
   session.onUnread = (n) => counts.push(n)
   session.alerts = false
   await session.start('test', 'test')
-  const incoming = { ...raw, id: '55', from: 'u0', to: 'ume', createdTime: 110n }
+  const incoming = { ...raw, id: '55', from: 'u0', to: 'ume', createdTime: Date.now() }
   client.emit('message', { raw: incoming })
   client.emit('message', { raw: incoming })
   client.emit('message', { raw: { ...incoming, from: 'ume', to: 'u0', id: '56' } })
-  assert.deepEqual(counts, [3, 4])
+  assert.deepEqual(counts, [1])
+  session.setForeground(null, true)
+  assert.deepEqual(counts, [1, 0])
+  assert.equal(session.room('cjoined').unread, 3)
+  client.emit('message', { raw: { ...incoming, id: '57' } })
+  session.setForeground(null, false)
+  assert.deepEqual(counts, [1, 0])
+  client.emit('message', { raw: { ...incoming, id: '58' } })
+  assert.deepEqual(counts, [1, 0, 1])
   client.emit('event', { type: 'SEND_CHAT_CHECKED', param1: 'u0' })
   client.base.getReqseq = async () => 1
   await session.history('cjoined')
   await session.markRead('cjoined', '52')
   await session.close()
-  assert.deepEqual(counts, [3, 4, 3, 0])
+  assert.deepEqual(counts, [1, 0, 1, 0])
 })
 
 test('a full sync picks up phone mute changes even when profiles omit the setting', async () => {

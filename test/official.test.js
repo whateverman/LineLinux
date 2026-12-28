@@ -164,14 +164,14 @@ test('LINE login alerts stay off the desktop and badges without sending a read r
     ['uother'],
   )
   assert.deepEqual(state.messages, [])
-  assert.deepEqual(counts, [3])
+  assert.deepEqual(counts, [])
   assert.deepEqual(alerts, [])
   await assert.rejects(session.history('uline'))
   await assert.rejects(session.setMuted('uline', true))
   await assert.rejects(session.markRead('uline', 'new'))
   assert.deepEqual(writes, [])
   session.client.emit('event', { type: 'SEND_CHAT_CHECKED', param1: 'uother' })
-  assert.deepEqual(counts, [3, 0])
+  assert.deepEqual(counts, [])
 })
 
 test('regular friends and groups named LINE remain visible', async (t) => {

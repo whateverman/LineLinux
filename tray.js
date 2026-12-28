@@ -82,12 +82,16 @@ function setup() {
 const quit = new Gio.SimpleAction({ name: 'quit' })
 quit.connect('activate', () => print('quit'))
 app.add_action(quit)
-app.connect('activate', () => print('show'))
+let initial = command === 'background'
+app.connect('activate', () => {
+  if (!initial) print('show')
+  initial = false
+})
 app.register(null)
 if (!app.get_dbus_connection()) System.exit(2)
 if (app.get_is_remote()) {
   if (command === 'quit') app.activate_action('quit', null)
-  else app.activate()
+  else if (command !== 'background') app.activate()
   app.get_dbus_connection().flush_sync(null)
   System.exit(0)
 }
@@ -111,6 +115,10 @@ try {
 } catch (error) {
   printerr('Tray unavailable: ' + error.message)
   System.exit(2)
+}
+if (command === 'background') {
+  print('background')
+  // The initial activation starts sync without showing a window.
 }
 app.hold()
 System.exit(app.run(['line-linux']))

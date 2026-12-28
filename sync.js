@@ -60,9 +60,16 @@ export function photoURL(record) {
   return 'https://profile.line-scdn.net/' + relative
 }
 
+// Only explicit presence timestamps are meaningful. Profile snapshot times,
+// status text, messages and read receipts say nothing about current availability.
+function lastActive(record) {
+  const value = Number(record?.lastActiveTimestampMs ?? record?.lastActiveTimeMillis)
+  if (Number.isSafeInteger(value) && value > 0 && value <= Date.now()) return value
+}
 function legacy(c) {
   return {
     id: c.mid,
+    lastActive: lastActive(c),
     lineNotices: c.displayName === 'LINE' && (c.capableBuddy || ['PROMOTION_BOT', 8].includes(c.type)),
     name: c.displayNameOverridden || c.displayName,
     hidden:
@@ -84,6 +91,7 @@ export async function profiles({ relation, talk }, mids) {
       const friend = r.friendDetail?.user || r.friendDetail?.bot
       return {
         id: r.targetUserMid,
+        lastActive: lastActive(r.presence) ?? lastActive(profile),
         lineNotices:
           profile?.profileName === 'LINE' && (['BOT', 2].includes(r.userType) || !!r.friendDetail?.bot),
         name: friend?.overriddenName || profile?.profileName,
@@ -177,8 +185,7 @@ export async function syncDirectory(session, chatsOnly = false) {
       const ids = await load(base)
       if (!active()) return
       for (const room of session.rooms.values()) room[field] = false
-      for (const id of ids)
-        if (id.startsWith(prefix) && id !== session.me) session.room(id)[field] = true
+      for (const id of ids) if (id.startsWith(prefix) && id !== session.me) session.room(id)[field] = true
       session.revision++
     } catch {
       issues.add(label)
@@ -207,10 +214,10 @@ export async function syncDirectory(session, chatsOnly = false) {
             const cached = room.messages.get(String(raw.id))
             if (cached) {
               recordReads(room, cached.item, raw.readCount)
+              if (raw.reactions) session.updateReactions(cached, raw.reactions, start)
               continue
             }
-            session.accept(raw, false, box.id)
-            const item = room.messages.get(String(raw.id))?.item
+            const item = session.acceptPreview(room, raw)
             if (session.synced && room.unread && item && !item.mine && item.time >= session.started)
               missed.push({ room, item })
           }
@@ -234,7 +241,7 @@ export async function syncDirectory(session, chatsOnly = false) {
     ])
   if (!active()) return
   for (const { room, item } of missed) {
-    session.alert(room, item)
+    session.incoming(room, item)
     if (room.opened && item.kind === 'text' && item.unavailable) {
       try {
         await session.history(room.id)
@@ -245,6 +252,8 @@ export async function syncDirectory(session, chatsOnly = false) {
   }
   if (chatsOnly) return [...issues]
   for (const [id, room] of session.rooms) {
+    // Restored rooms have no membership flags until their directory requests succeed.
+    if (issues.has('chats') || issues.has(id.startsWith('c') ? 'groups' : 'contacts')) continue
     if (!room.chat && !room.friend && !room.joined) session.rooms.delete(id)
   }
   const rooms = [...session.rooms.values()].filter((r) => r.chat || r.friend || r.joined)
@@ -293,6 +302,7 @@ export async function syncDirectory(session, chatsOnly = false) {
         }
         room.hidden = person.hidden
         room.status = person.status
+        room.lastActive = person.hidden ? undefined : person.lastActive
         room.photo = person.photo
         applyMute(room, person.muted)
         if (person.photo) session.photos.set(person.id, person.photo)
@@ -303,18 +313,42 @@ export async function syncDirectory(session, chatsOnly = false) {
     batches(
       chats,
       'group names',
-      async (chatMids) =>
-        (await base.talk.getChats({ chatMids, withMembers: false, withInvitees: false })).chats,
+      async (chatMids) => {
+        const get = (withMembers) => base.talk.getChats({ chatMids, withMembers, withInvitees: false })
+        try {
+          return (await get(true)).chats
+        } catch {
+          return (await get(false)).chats
+        }
+      },
       (group) => {
         const room = session.rooms.get(group.chatMid)
         if (room) {
           room.name = group.chatName || group.name || room.name
           room.photo = photoURL(group)
+          const members = group.extra?.groupExtra?.memberMids
+          if (members)
+            room.members = Object.keys(members).filter((id) => id.startsWith('u') && id !== session.me)
           applyMute(room, group.notificationDisabled)
         }
       },
     ),
   ])
+  const candidates = new Set()
+  for (const room of rooms) {
+    if (!room.photo && room.members)
+      for (const mid of room.members.slice(0, 4))
+        if (!session.photos.has(mid) && !session.names.has(mid)) candidates.add(mid)
+  }
+  await batches(
+    [...candidates],
+    'group photos',
+    (mids) => profiles(base, mids),
+    (p) => {
+      if (p.name) session.names.set(p.id, p.name)
+      if (p.photo) session.photos.set(p.id, p.photo)
+    },
+  )
   // Older profile responses omit notification settings. Query just those
   // conversations, without making the rest of the directory depend on it.
   const missing = [...needsMute]

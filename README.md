@@ -10,12 +10,16 @@ An unofficial LINE desktop client for Linux. Chat with friends and groups, share
 
 ## Features
 
+- Resume a saved session with the Linux desktop keyring. Sign out from Settings to forget the account.
+- Reply to messages, follow clickable links and view local link cards. React with the six standard reactions and see supported custom LINE emoji.
+- Keep encrypted drafts across restarts and load missing history in the background.
+- Start in the tray at desktop login with **Settings → Start at login**.
 - Sync friends, groups and recent chats. Search conversations and see read receipts.
 - Send text, images, videos and files up to 25 MiB. Use emoji, stickers and Keep Memo.
 - Get desktop notifications, mute individual chats and see unread counts in the tray and Ubuntu Dock.
 - Switch between [light and dark themes](test/dark.png) and use [offline English spellcheck](test/spelling.png).
 
-The client loads up to 40 recent messages per chat. Full history, OpenChat and complete purchased sticker libraries are unavailable.
+Each recent-history request loads up to 40 messages. The local cache retains up to 150 messages per chat and 10,000 overall. Full history, OpenChat and complete purchased sticker libraries are unavailable.
 
 ## Install on Ubuntu
 
@@ -26,7 +30,7 @@ The installer targets **Ubuntu 24.04, 64-bit Intel or AMD (amd64)**. It bundles 
 3. In the download directory, set the version to the release you downloaded, without the leading `v`. Check the file and install it only if the checksum passes.
 
    ```bash
-   version=0.1.0
+   version=0.3.2
    file="line-linux_${version}_amd64.deb"
    sha256sum -c "$file.sha256" && sudo apt install "./$file"
    ```
@@ -41,9 +45,9 @@ To upgrade, quit the running app and install the newer package the same way. To 
 2. Enter your registered LINE email and password in the Linux app. Confirm the displayed PIN on your phone only if you initiated the sign-in. The linked session may appear as an iPad.
 3. Select a conversation. Opening a chat and viewing its latest message can send a read receipt. Review LINE login alerts on your phone.
 
-With an active tray, closing the window keeps the session running. Use the tray menu’s **Quit** action to exit. You’ll sign in again on the next launch. Without tray support, closing the window exits the app.
+With an active tray, closing the window keeps the session running. Use the tray menu’s **Quit** action to exit. Your next launch automatically resumes the linked session unless LINE has expired or revoked it. Choose **⋯ → Log out** to clear it and sign out. Without tray support, closing the window exits the app.
 
-The app keeps session data and recent chats in memory, listens on loopback, and uses a temporary browser profile. Theme preferences and files you download persist. An abnormal exit can leave temporary files. See the [user guide](docs/USAGE.md) for notification settings, the optional Keep Memo transfer check and data handling.
+The normal app stores the LINE access token, token refresh data when available, device encryption keys and request sequence in your desktop Secret Service. The app never saves your password or PIN. Recent chats and text drafts are cached locally with an account-bound encryption key in the same keyring. Logging out removes the cache. The browser window uses an isolated temporary profile and connects to a loopback server. Theme preferences and files you download persist. An abnormal exit can leave temporary files. See the [user guide](docs/USAGE.md) for notification settings, the optional Keep Memo transfer check and data handling.
 
 ## Build from source
 
@@ -53,8 +57,8 @@ These steps target Ubuntu 24.04 on x86-64. You need a supported browser and [nvm
 
 ```bash
 sudo apt update
-sudo apt install git ca-certificates curl xz-utils dpkg desktop-file-utils \
-  gjs gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libnotify-bin \
+sudo apt install git ca-certificates curl xz-utils util-linux xdg-utils dpkg desktop-file-utils \
+  gjs python3-gi gir1.2-secret-1 gnome-keyring gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libnotify-bin \
   aspell aspell-en fonts-noto-core fonts-noto-color-emoji
 ```
 

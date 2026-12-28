@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process'
+import { autostart } from './autostart.js'
+import { spawn, execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -6,6 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createInterface } from 'node:readline'
 import { closeNotifications, desktopAlert } from './notifications.js'
+import { keyring, lockSession } from './session-store.js'
 import { startServer } from './server.js'
 
 if (process.argv.includes('--version')) {
@@ -22,6 +24,7 @@ const browser =
 if (!browser) throw Error('Set LINE_BROWSER to a Chromium-based browser executable')
 const desktopId = 'brave-127.0.0.1__linelinux-Default.desktop'
 const memo = process.argv.includes('--memo')
+const background = process.argv.includes('--background') && !memo
 const quitOnly = process.argv.includes('--quit')
 let tray, child, app, profile
 let closing = false
@@ -29,15 +32,31 @@ let hiding = false
 let reopen = false
 
 async function start() {
+  // The keyring is shared even when launchers supply different XDG directories.
+  if (!memo && lockSession(homedir()) === undefined) {
+    console.warn('LINE Linux is already running.')
+    closing = true
+    tray?.stdin.end()
+    return
+  }
   const config = process.env.XDG_CONFIG_HOME || join(homedir(), '.config')
   app = await startServer({
     notify: desktopAlert,
+    launchUrl: (href) =>
+      new Promise((resolve, reject) =>
+        execFile('/usr/bin/xdg-open', [href], { timeout: 15000 }, (error) =>
+          error ? reject(error) : resolve(),
+        ),
+      ),
     onUnread(count) {
       if (!closing && tray?.stdin.writable) tray.stdin.write('unread ' + count + '\n')
       // Ubuntu Dock otherwise falls back to counting old notification banners.
       if (!count) closeNotifications()
     },
     chats: !memo,
+    vault: memo ? undefined : keyring,
+    cacheDir: join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'line-linux'),
+    startupSetting: memo ? undefined : autostart(config),
     themeFile: join(config, 'line-linux', 'theme'),
   })
   profile = await mkdtemp(join(tmpdir(), 'line-preview-'))
@@ -140,7 +159,7 @@ function startTray() {
       local('./tray.js'),
       local('./ui/line.png'),
       memo ? 'memo' : 'chats',
-      quitOnly ? 'quit' : 'show',
+      quitOnly ? 'quit' : background ? 'background' : 'show',
       desktopId,
     ],
     { stdio: ['pipe', 'pipe', 'inherit'] },
@@ -149,6 +168,7 @@ function startTray() {
   tray.stdin.on('error', () => {})
   tray.on('error', () => console.warn('Tray unavailable. Closing the window will quit LINE Linux.'))
   createInterface({ input: tray.stdout }).on('line', (command) => {
+    if (command === 'background') startup ??= start()
     if (command === 'show') void show()
     if (command === 'hide') hide()
     if (command === 'quit') void quit()

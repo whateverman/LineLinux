@@ -1,3 +1,4 @@
+import { links } from './ui/links.js'
 import { createServer } from 'node:http'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -7,6 +8,8 @@ import { spell } from './spell.js'
 
 const paths = new Map([
   ['/linelinux', ['ui/index.html', 'text/html']],
+  ['/links.js', ['ui/links.js', 'text/javascript']],
+  ['/reactions.js', ['ui/reactions.js', 'text/javascript']],
   ['/expressions.js', ['ui/expressions.js', 'text/javascript']],
   ['/app.js', ['ui/app.js', 'text/javascript']],
   ['/spelling.js', ['ui/spelling.js', 'text/javascript']],
@@ -19,8 +22,28 @@ const paths = new Map([
 ])
 const token = () => randomBytes(32).toString('hex')
 
-export async function startServer({ login, chats = false, notify, onUnread, themeFile } = {}) {
-  let session = new Session({ login, chats, notify, onUnread })
+export async function startServer({
+  login,
+  tokenLogin,
+  cacheDir,
+  startupSetting,
+  launchUrl,
+  vault,
+  chats = false,
+  notify,
+  onUnread,
+  themeFile,
+} = {}) {
+  const create = () => new Session({ login, tokenLogin, vault, chats, notify, onUnread, cacheDir })
+  let session = create()
+  let autostart = await startupSetting?.()
+  const restore = () => {
+    const target = session
+    target.restore().catch(() => {
+      target.error = 'Could not resume LINE. Reopen the app.'
+    })
+  }
+  restore()
   let previous = ''
   let lastTestId = 0
   let resume
@@ -54,7 +77,7 @@ export async function startServer({ login, chats = false, notify, onUnread, them
       if (req.method !== 'POST' || req.headers.origin !== origin) return fail(403)
       if (req.url === '/open' && bootstrap && req.headers['x-session'] === bootstrap) {
         bootstrap = null
-        return json({ secret, resume })
+        return json({ secret, resume, autostart })
       }
       if (req.headers['x-session'] !== secret) return fail(403)
       const parts = []
@@ -81,6 +104,10 @@ export async function startServer({ login, chats = false, notify, onUnread, them
       const input = JSON.parse(body.toString() || '{}')
       const { id } = input
       switch (req.url) {
+        case '/retry':
+          if (session.phase !== 'paused') return fail(409)
+          restore()
+          return json({})
         case '/login':
           if (session.phase !== 'idle') return fail(409)
           if (!input.email || !input.password) return fail(400)
@@ -102,8 +129,10 @@ export async function startServer({ login, chats = false, notify, onUnread, them
             if (step !== previous) console.info('Private test · ' + step)
             previous = step
           }
-          if (typeof input.active === 'boolean') session.setForeground(input.active ? id : null)
+          if (typeof input.active === 'boolean')
+            session.setForeground(input.active ? id : null, input.focused)
           const state = session.state(id, input.revision)
+          if (!state.unchanged) state.autostart = autostart
           if (session.mode === 'chats' && !login && !state.unchanged) {
             const step =
               state.error ||
@@ -135,7 +164,16 @@ export async function startServer({ login, chats = false, notify, onUnread, them
             input.text.length > 5000
           )
             return fail(400)
-          resume = { id, text: input.text }
+          session.setDraft(id, input.text, input.reply)
+          if (input.deselect === true) {
+            resume = { deselect: true }
+            session.setForeground(null, session.focused)
+          } else resume = { id, text: input.text, reply: input.reply }
+          return json({})
+        case '/autostart':
+          if (!startupSetting || typeof input.enabled !== 'boolean') return fail(400)
+          await startupSetting(input.enabled)
+          autostart = input.enabled
           return json({})
         case '/theme':
           if (input.theme !== 'light' && input.theme !== 'dark') return fail(400)
@@ -155,7 +193,11 @@ export async function startServer({ login, chats = false, notify, onUnread, them
           return json({})
         case '/expression':
           return json({
-            key: await session.send(id, { stickerId: input.stickerId, emojiId: input.emojiId }),
+            key: await session.send(id, {
+              stickerId: input.stickerId,
+              emojiId: input.emojiId,
+              reply: input.reply,
+            }),
           })
         case '/sync':
           if (session.mode === 'private' || session.phase !== 'ready') return fail(403)
@@ -164,13 +206,23 @@ export async function startServer({ login, chats = false, notify, onUnread, them
         case '/mute':
           await session.setMuted(id, input.muted)
           return json({})
+        case '/link': {
+          const item = session.rooms.get(id)?.messages.get(input.key)?.item
+          if (!launchUrl || !item || !links(item.text).some((link) => link.href === input.href))
+            return fail(400)
+          await launchUrl(input.href)
+          return json({})
+        }
+        case '/react':
+          await session.react(id, input.key, input.type)
+          return json({})
         case '/read':
           await session.markRead(id, input.key)
           return json({})
         case '/history':
           return json({ rows: await session.history(id) })
         case '/text':
-          return json({ key: await session.send(id, { text: input.text }) })
+          return json({ key: await session.send(id, { text: input.text, reply: input.reply }) })
         case '/download': {
           const file = await session.download(id, input.key)
           res.setHeader('X-Filename', encodeURIComponent(file.name.toWellFormed()))
@@ -179,13 +231,17 @@ export async function startServer({ login, chats = false, notify, onUnread, them
             .end(Buffer.from(await file.arrayBuffer()))
         }
         case '/logout':
-          if (session.phase !== 'ready') return fail(409)
+          if (!['ready', 'paused'].includes(session.phase)) return fail(409)
           try {
-            await session.close()
-          } finally {
+            await session.close(true)
+          } catch {
+            if (session.phase !== 'closed') return json({ blocked: true })
             resume = undefined
-            session = new Session({ login, chats, notify, onUnread })
+            session = create()
+            return json({ remoteFailed: true })
           }
+          resume = undefined
+          session = create()
           return json({})
         default:
           return fail(404)

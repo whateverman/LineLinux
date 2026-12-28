@@ -36,8 +36,9 @@ async function signIn(page) {
   await page.locator('.room b', { hasText: 'Mika Tanaka' }).click()
   await page.waitForSelector('.row')
 }
-async function ui(t, login = fixtureLogin, chats = true, notify, themeFile) {
+async function ui(t, login = fixtureLogin, chats = true, notify, themeFile, saved = {}) {
   const app = await startServer({
+    ...saved,
     chats,
     notify,
     themeFile,
@@ -58,7 +59,7 @@ async function ui(t, login = fixtureLogin, chats = true, notify, themeFile) {
   t.after(() => assert.deepEqual(errors, []))
   const { origin, hash } = new URL(app.url)
   await page.goto(app.url)
-  await page.waitForSelector('#credentials button:enabled')
+  await page.waitForSelector(saved.vault ? '#desktop:visible' : '#credentials button:enabled')
   const rejected = async (path, headers) =>
     assert.equal((await fetch(origin + '/' + path, { method: 'POST', headers })).status, 403)
   await rejected('open', { 'X-Session': hash.slice(1), origin })
@@ -136,7 +137,13 @@ test('test provider echoes text and sends, receives, renders and saves identical
     if (!i) await page.waitForFunction(() => document.querySelector('.media img')?.naturalWidth === 480)
     if (i === 1) await page.waitForFunction(() => document.querySelector('.media video')?.duration === 2)
     const pending = page.waitForEvent('download')
-    await incoming.locator('button').click()
+    if (i === 2) await incoming.locator('button').click()
+    else {
+      assert.equal(await incoming.getByText(name, { exact: false }).isVisible(), false)
+      if (i === 1) await incoming.locator('.videoPlay').waitFor()
+      await incoming.locator(i === 1 ? '.videoPlay' : 'img').click({ button: 'right' })
+      await page.locator('#reactionMenu .messageAction', { hasText: 'Download' }).click()
+    }
     const dl = await pending
     assert.equal(dl.suggestedFilename(), name)
     assert.deepEqual(await readFile(await dl.path()), await readFile('samples/' + name))
@@ -581,6 +588,29 @@ test('reopening uses a fresh launch key and resumes the selected chat and draft'
   await other.waitForSelector('#title:text("Sam Lee")')
   assert.equal(await other.inputValue('#text'), 'unsent')
   assert.equal(await other.isVisible('#signin'), false)
+  await other.click('#find')
+  await other.keyboard.press('Escape')
+  assert.equal(await other.isVisible('#query'), false)
+  assert.equal(await other.isVisible('#compose'), true)
+  await other.fill('#text', 'keep this draft')
+  const closed = other.waitForResponse(
+    (r) => r.url().endsWith('/view') && r.request().postDataJSON().deselect,
+  )
+  await other.keyboard.press('Escape')
+  await closed
+  await other.waitForSelector('#empty:visible')
+  assert.equal(await other.locator('.room.selected').count(), 0)
+  assert.equal(await other.isVisible('#compose'), false)
+  await other.close()
+  app.windowClosed()
+  const reopened = await browser.newPage()
+  await reopened.goto(app.openWindow())
+  await reopened.waitForSelector('#empty:visible')
+  await reopened.locator('.room b', { hasText: 'Sam Lee' }).click()
+  assert.equal(await reopened.inputValue('#text'), 'keep this draft')
+  await reopened.click('#closeChat')
+  await reopened.waitForSelector('#empty:visible')
+  assert.equal(await reopened.isVisible('#closeChat'), false)
 })
 
 test('unread counters are circular for single, double and capped counts', async (t) => {
@@ -670,8 +700,7 @@ test('right-click mutes a group without reading it and the header toggles direct
       .locator(selector)
       .first()
       .evaluate(
-        (node) =>
-          !node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+        (node) => !node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
       )
   assert.equal(await prevented('#email'), true)
   await signIn(page)
@@ -840,9 +869,218 @@ test('sent messages show live direct and group read status without replacing mes
   notify('c2', 'u3')
   await page.locator('.receipt', { hasText: 'Read 2' }).waitFor()
   assert.deepEqual(await labels.allTextContents(), ['Read 2'])
+  assert.equal(await page.locator('.readerBar .reader').count(), 2)
   if (process.env.SHOTS) await page.screenshot({ path: 'test/receipts.png' })
   await page.locator('.room', { hasText: 'Keep Memo' }).click()
   await page.waitForSelector('#title:text("Keep Memo")')
   await page.getByText('Train tickets', { exact: true }).last().waitFor()
   assert.equal(await labels.count(), 0)
+})
+
+test('reaction picker, change, undo and live updates keep the same message and video', async (t) => {
+  const calls = []
+  let client
+  const page = await ui(t, async (options) => {
+    client = await fixtureLogin(options)
+    const talk = client.base.talk
+    const raw = (await talk.getRecentMessagesV2({ messageBoxId: 'u1' })).at(-1)
+    raw.id = '6888888888888888888'
+    raw.reactions = [{ fromUserMid: 'u1', reactionType: { predefinedReactionType: 'LOVE' } }]
+    const upload = client.base.obs.uploadMediaByE2EE
+    talk.react = async ({ id, reaction }) => {
+      calls.push([String(id), reaction])
+    }
+    talk.cancelReaction = async ({ cancelReactionRequest }) =>
+      calls.push([String(cancelReactionRequest.messageId), null])
+    client.base.obs.uploadMediaByE2EE = async (opts) => {
+      const sent = await upload(opts)
+      sent.id = '6888888888888888889'
+      return sent
+    }
+    const download = client.base.obs.downloadMediaByE2EE
+    client.base.obs.downloadMediaByE2EE = async (m) =>
+      m.id === '6888888888888888889'
+        ? new File([await readFile('samples/motion.mp4')], 'motion.mp4', { type: 'video/mp4' })
+        : download(m)
+    return client
+  })
+  await signIn(page)
+  const row = page.locator('#message-6888888888888888888')
+  const bubble = await row.locator('.bubble').elementHandle()
+  await row.locator('.bubble').click({ button: 'right' })
+  assert.equal(await page.locator('#reactionMenu button:not(.messageAction)').count(), 6)
+  if (process.env.SHOTS) await page.screenshot({ path: 'test/reactions.png' })
+  await page.click('#reactionMenu [title=Love]')
+  await row.locator('.reactionChip[aria-pressed=true]').waitFor()
+  assert.equal(await row.locator('.reactionChip').innerText(), '❤️ 2')
+  await row.hover()
+  await row.locator('.reactBtn').click()
+  await page.click('#reactionMenu [title=Laugh]')
+  await row.locator('.reactionChip[title^=Laugh]').waitFor()
+  await row.locator('.reactionChip[title^=Laugh]').click()
+  await page.click('#reactionMenu [aria-pressed=true]')
+  await row.locator('.reactionChip[aria-pressed=true]').waitFor({ state: 'detached' })
+  assert.deepEqual(
+    calls.map((c) => c[1]),
+    ['LOVE', 'FUN', null],
+  )
+  assert.ok(await bubble.evaluate((n) => n.isConnected))
+  const raw = (await client.base.talk.getRecentMessagesV2({ messageBoxId: 'u1' })).at(-1)
+  raw.reactions = [{ fromUserMid: 'u1', reactionType: { predefinedReactionType: 'NICE' } }]
+  client.emit('event', { type: 'NOTIFIED_SEND_REACTION', param1: 'u1' })
+  await row.locator('.reactionChip[title^=Like]').waitFor()
+  await page.setInputFiles('#filepicker', 'samples/motion.mp4')
+  await page.click('#sendBtn')
+  const sent = page.locator('#message-6888888888888888889')
+  const video = await sent.locator('video').elementHandle()
+  await sent.locator('.reactBtn').click()
+  await page.click('#reactionMenu [title=Wow]')
+  await sent.locator('.reactionChip[aria-pressed=true]').waitFor()
+  assert.ok(await video.evaluate((n) => n.isConnected))
+})
+
+test('saved session opens Chats automatically and manual logout returns to a clean sign-in', async (t) => {
+  let record = { token: 'synthetic-token', mid: 'uself', data: {} }
+  let ended = false
+  const page = await ui(t, async () => assert.fail('password requested'), true, undefined, undefined, {
+    vault: async (action, value) => {
+      if (action === 'load') return record
+      record = action === 'save' ? value : null
+    },
+    tokenLogin: async ({ accessToken }) => {
+      assert.equal(accessToken, record.token)
+      const client = await fixtureLogin({ onPincodeRequest: () => {} })
+      client.base.authToken = accessToken
+      client.base.auth.logoutZ = async () => {
+        ended = true
+      }
+      return client
+    },
+  })
+  await page.locator('.room b', { hasText: 'Mika Tanaka' }).waitFor()
+  assert.equal(await page.isVisible('#signin'), false)
+  assert.equal(await page.locator('.row').count(), 0)
+  await page.click('nav .settingsBtn')
+  await page.click('#logoutBtn')
+  await page.waitForSelector('#email:visible')
+  assert.ok(ended)
+  assert.equal(record, null)
+  assert.equal(await page.inputValue('#password'), '')
+})
+
+test('quoted replies, drafts, link previews, combined group icons and custom reactions', async (t) => {
+  const sent = [],
+    opened = []
+  let enabled = false
+  const page = await ui(
+    t,
+    async (opts) => {
+      const client = await fixtureLogin(opts)
+      const { talk, relation } = client.base
+      const messages = await talk.getRecentMessagesV2({ messageBoxId: 'u1' })
+      const msg = messages.at(-1)
+      msg.id = '6977777777777777777'
+      msg.text = 'Read https://example.org/trail-map.'
+      msg.reactions = ['NICE', 'NICE', '❤️', '👌', { 1: '5ac1bfd5040ab15980c9b435', 2: '011' }].map(
+        (v, i) => ({
+          fromUserMid: 'u' + i,
+          reactionType: i < 2 ? { predefinedReactionType: v } : { 2: v },
+        }),
+      )
+      const send = talk.sendMessage
+      talk.sendMessage = async (opts) => {
+        sent.push(opts)
+        return send(opts)
+      }
+      talk.getChats = async () => ({
+        chats: [
+          {
+            chatMid: 'c2',
+            chatName: 'Weekend plans',
+            extra: { groupExtra: { memberMids: { uself: 0, u1: 1, u3: 2 } } },
+          },
+        ],
+      })
+      const profiles = relation.getContactsV3
+      relation.getContactsV3 = async (opts) => {
+        const data = await profiles(opts)
+        for (const p of data.responses) p.targetProfileDetail.picturePath = '/p/' + p.targetUserMid
+        return data
+      }
+      return client
+    },
+    true,
+    undefined,
+    undefined,
+    {
+      launchUrl: (href) => opened.push(href),
+      startupSetting: async (value) => {
+        if (value !== undefined) enabled = value
+        return enabled
+      },
+    },
+  )
+  await page.route('https://profile.line-scdn.net/**', (route) =>
+    route.fulfill({ path: 'ui/line.png', contentType: 'image/png' }),
+  )
+  await page.route('https://stickershop.line-scdn.net/**', (route) =>
+    route.fulfill({ path: 'samples/bars.png', contentType: 'image/png' }),
+  )
+  await signIn(page)
+  await page.waitForSelector('.linkCard')
+  assert.equal(await page.locator('.combined img').count(), 2)
+  assert.equal(await page.locator('.reactionChip').count(), 4)
+  assert.equal(await page.locator('.reactionChip img').count(), 1)
+  assert.equal(opened.length, 0)
+  await page.click('.url')
+  await page.waitForTimeout(120)
+  assert.deepEqual(opened, ['https://example.org/trail-map'])
+  await page.locator('.linkCard').click({ button: 'right' })
+  await page.getByRole('button', { name: 'Reply', exact: true }).click()
+  await page.fill('#text', 'I will join')
+  await page.locator('.room b', { hasText: 'Alex Chen' }).click()
+  await page.locator('.room b', { hasText: 'Mika' }).click()
+  await page.waitForSelector('#reply:visible')
+  assert.equal(await page.inputValue('#text'), 'I will join')
+  await page.click('#sendBtn')
+  await page.waitForSelector('.quoted')
+  assert.equal(sent[0].relatedMessageId, '6977777777777777777')
+  assert.ok(sent[0].e2ee)
+  if (process.env.SHOTS) await page.screenshot({ path: 'test/desktop.png' })
+  await page.click('nav .settingsBtn')
+  await page.check('#autostart')
+  await page.waitForSelector('#autostart:checked:enabled')
+  assert.equal(enabled, true)
+})
+
+test('incoming typing is temporary, scoped to the sender, and leaves drafts and unread alone', async (t) => {
+  let client
+  const page = await ui(t, async (opts) => {
+    client = await fixtureLogin(opts)
+    const get = client.base.relation.getContactsV3
+    client.base.relation.getContactsV3 = async (options) => {
+      const result = await get(options)
+      for (const row of result.responses) row.presence = { lastActiveTimestampMs: Date.now() - 301000 }
+      return result
+    }
+    return client
+  })
+  await signIn(page)
+  await page.waitForSelector('#presence:visible')
+  assert.equal(await page.innerText('#presence'), 'Active 5m ago')
+  await page.fill('#text', 'preserved')
+  const emit = (param1, param2, param3) =>
+    client.emit('event', { type: 'NOTIFIED_TYPING', param1, param2, param3 })
+  emit('u1', '1')
+  await page.waitForSelector('#presence.typing')
+  emit('c2', 'u3', '1')
+  await page.getByText('Alex Chen is typing…', { exact: true }).waitFor()
+  assert.equal(await page.innerText('#presence'), 'Typing…')
+  if (process.env.SHOTS) await page.screenshot({ path: 'test/typing.png' })
+  emit('u1', '0')
+  await page.waitForSelector('#presence:not(.typing)')
+  assert.equal(await page.innerText('#presence'), 'Active 5m ago')
+  assert.equal(await page.inputValue('#text'), 'preserved')
+  assert.equal(await page.innerText('.unread'), '1')
+  await page.waitForSelector('.typing', { state: 'detached' })
 })

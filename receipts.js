@@ -1,4 +1,4 @@
-// Only aggregate counts leave the backend. Receipts from this account's
+// Reader IDs stay in the backend. Receipts from this account's
 // other devices are about our own unread badges, not who read our messages.
 export function recordReads(room, item, count) {
   if (!item?.mine || room.memo || !Number.isSafeInteger(count) || count < 1) return false
@@ -56,15 +56,27 @@ export async function refreshReads(session, room) {
     if (!result?.ranges) throw Error('No range response for this chat')
     const readers = Object.entries(result.ranges)
       .filter(([mid]) => mid.startsWith('u') && mid !== session.me && (group || mid === room.id))
-      .map(([, entries]) => intervals(entries))
+      .map(([mid, entries]) => [mid, intervals(entries)])
     for (const { item } of outgoing) {
       const id = messageId(item.key)
       if (!id) continue
-      const count = readers.filter((ranges) =>
+      const matches = readers.filter(([, ranges]) =>
         ranges.some(({ start, end }) => start <= id && id <= end),
-      ).length
-      if (recordReads(room, room.messages.get(item.key)?.item, count)) session.revision++
+      )
+      const current = room.messages.get(item.key)
+      if (!current) continue
+      if (recordReads(room, current.item, matches.length)) session.changed()
+      if (group)
+        for (const [mid] of matches) {
+          if (!room.readers) room.readers = new Map()
+          const previous = room.readers.get(mid)
+          if (!previous || id > BigInt(previous)) {
+            room.readers.set(mid, item.key)
+            session.changed()
+          }
+        }
     }
+    if (group && room.readers) void session.resolveSenders(room.id)
   } catch {
     // Some linked sessions supply counts only with cursor-based history.
     // Don't re-render or re-decrypt messages just to update a receipt.
@@ -82,7 +94,7 @@ export async function refreshReads(session, room) {
       })
       if (session.controller.signal.aborted || session.rooms.get(room.id) !== room) return
       for (const raw of rows) {
-        if (recordReads(room, room.messages.get(String(raw.id))?.item, raw.readCount)) session.revision++
+        if (recordReads(room, room.messages.get(String(raw.id))?.item, raw.readCount)) session.changed()
       }
     } catch {
       // Receipts are optional. Retain any previously confirmed counts.

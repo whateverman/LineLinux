@@ -1,3 +1,6 @@
+import { HistoryCache } from './cache.js'
+import { reactions, canReact, summarize } from './ui/reactions.js'
+import { SessionStorage, expired } from './session-store.js'
 import { randomInt, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
@@ -9,7 +12,7 @@ import {
   lineEmojiMetadata,
 } from './ui/expressions.js'
 import { syncDirectory, profiles, photoURL, noticeBox, readMute } from './sync.js'
-import { emailLogin, loginFailure } from './login.js'
+import { emailLogin, loginFailure, resumeLogin } from './login.js'
 import { recordReads, refreshReads } from './receipts.js'
 
 export const limit = 25 * 1024 * 1024
@@ -87,6 +90,18 @@ function latest(room) {
   return last
 }
 
+function preview(room) {
+  const last = latest(room)
+  if (!last?.unavailable) return last
+  return (
+    [...room.messages.values()]
+      .map((e) => e.item)
+      .filter((m) => !m.unavailable)
+      .sort(compareMessages)
+      .at(-1) || last
+  )
+}
+
 // LINE may report a newer delivery than the history a linked device can see.
 function deliveredKey(room, last = latest(room)) {
   const cursor = room.cursor?.messageId?.toString()
@@ -101,8 +116,30 @@ function phoneNotice(room) {
   return room.unread > 0 && room.id.startsWith('u') && !room.memo && !room.messages.size
 }
 
+function mergeReactions(entry, rows, start) {
+  if (!Array.isArray(rows) || entry.reacting || entry.reacted > start) return false
+  entry.reactions = rows
+  return true
+}
+
 export class Session {
-  constructor({ login = emailLogin, chats = false, notify, onUnread } = {}) {
+  constructor({
+    login = emailLogin,
+    tokenLogin = resumeLogin,
+    cacheDir,
+    vault,
+    chats = false,
+    notify,
+    onUnread,
+  } = {}) {
+    this.vault = chats ? vault : undefined
+    this.cacheDir = this.vault && cacheDir
+    this.drafts = new Map()
+    this.badges = new Map()
+    this.triedHistory = new Set()
+    this.historyFailures = 0
+    this.tokenLogin = tokenLogin
+    this.saving = Promise.resolve()
     this.login = login
     this.mode = chats ? 'chats' : 'private'
     this.rooms = new Map()
@@ -117,10 +154,70 @@ export class Session {
     this.revision = 0
     this.controller = new AbortController()
   }
+  async restore() {
+    if (!this.vault || !['idle', 'paused'].includes(this.phase)) return
+    this.phase = 'restoring'
+    this.error = undefined
+    let saved
+    try {
+      saved = await this.vault('load')
+      if (this.controller.signal.aborted) return
+      if (!saved) {
+        this.phase = 'idle'
+        return
+      }
+      if (!saved.mid || !saved.token || typeof saved.token !== 'string') throw Error()
+      this.storage = new SessionStorage(saved)
+      const client = await this.tokenLogin(
+        { accessToken: saved.token },
+        { device: 'IOSIPAD', storage: this.storage },
+      )
+      if (client.base.profile?.mid !== saved.mid) throw Error()
+      this.client = client
+      this.saved = true
+      this.storage.cacheKey = saved.cacheKey
+    } catch (err) {
+      if (this.controller.signal.aborted) return
+      if (saved && expired(err)) {
+        try {
+          await this.vault('clear')
+          if (this.cacheDir) await new HistoryCache(this.cacheDir, saved.mid).clear().catch(() => {})
+          this.phase = 'idle'
+          this.error = 'Your LINE session expired. Sign in again.'
+          return
+        } catch {
+          /* Keep the retry option when the keyring is locked. */
+        }
+      }
+      this.phase = 'paused'
+      this.error = saved
+        ? 'Could not resume LINE. Check your connection and retry.'
+        : 'Unlock your desktop keyring and retry.'
+      return
+    }
+    await this.connected()
+  }
+  saveSession() {
+    if (!this.vault || !this.client) return this.saving
+    const base = this.client.base
+    this.saving = this.saving.then(async () => {
+      const previous = this.saveFailed
+      try {
+        await this.vault('save', this.storage.snapshot(base))
+        this.saved = true
+        this.saveFailed = false
+      } catch {
+        this.saveFailed = true
+      }
+      if (previous !== this.saveFailed) this.revision++
+    })
+    return this.saving
+  }
   async start(email, password) {
     if (this.phase !== 'idle' || !email || !password) throw Error()
     this.error = undefined
     this.phase = 'login'
+    this.storage = new SessionStorage()
     let stage = 'starting email login'
     try {
       this.client = await this.login(
@@ -135,7 +232,7 @@ export class Session {
         },
         // LINEJS documents IOSIPAD for password login. ANDROIDSECONDARY uses a
         // different session exchange after the PIN.
-        { device: 'IOSIPAD' },
+        { device: 'IOSIPAD', storage: this.storage },
         (step) => {
           stage = step
           this.pin = undefined
@@ -147,8 +244,49 @@ export class Session {
       this.error = loginFailure(stage, err)
       return
     }
+    await this.connected()
+  }
+  async connected() {
+    if (this.controller.signal.aborted) return
     this.pin = this.error = undefined
     this.me = this.client.base.profile.mid
+    if (this.cacheDir) {
+      const oldKey = this.storage.cacheKey
+      this.cache = new HistoryCache(this.cacheDir, this.me, oldKey)
+      this.storage.cacheKey = this.cache.key.toString('base64')
+      if (oldKey) {
+        try {
+          const cached = await this.cache.load()
+          if (cached) {
+            this.drafts = cached.drafts
+            for (const { id, messages, readers, needsPage } of cached.rooms) {
+              const room = this.room(id)
+              room.messages = new Map(messages)
+              room.readers = readers
+              room.needsPage = needsPage
+              room.time = latest(room)?.time || 0
+              for (const entry of room.messages.values())
+                entry.item.reactions = summarize(entry.reactions, this.me)
+            }
+          }
+        } catch {
+          this.cacheFailed = true
+          this.cacheReadFailed = true
+        }
+      }
+    }
+    if (this.vault) {
+      this.storage.mid = this.me
+      // Token and refresh-token changes are emitted separately by LINEJS.
+      this.storage.changed = () => {
+        clearTimeout(this.saveTimer)
+        this.saveTimer = setTimeout(() => this.saveSession(), 200)
+        this.saveTimer.unref()
+      }
+      this.client.base.on?.('update:authtoken', this.storage.changed)
+      await this.saveSession()
+      if (this.controller.signal.aborted) return
+    }
     this.started = Date.now()
     this.phase = 'ready'
     if (this.mode === 'private') this.marker = 'Memo ' + randomUUID().slice(0, 8)
@@ -167,7 +305,22 @@ export class Session {
           )
         )
           this.scheduleSync()
+        if (event.type === 'NOTIFIED_TYPING' || event.type === 62) this.typingEvent(event)
         if (event.type === 'UPDATE_SERVICE_CHAT_NOTIFICATION_TEXT') this.scheduleSync()
+        if (['SEND_REACTION', 'NOTIFIED_SEND_REACTION', 139, 140].includes(event.type)) {
+          // The operation is only a hint. Use the server's per-message list
+          // so another device can change or undo our reaction, too.
+          const room = [event.param1, event.param2, this.foreground]
+            .map((id) => this.rooms.get(id))
+            .find((r) => r?.opened)
+          if (room && !room.reactionTimer) {
+            room.reactionTimer = setTimeout(() => {
+              room.reactionTimer = undefined
+              void this.refreshReactions(room)
+            }, 450)
+            room.reactionTimer.unref()
+          }
+        }
         if (event.type === 'NOTIFIED_READ_MESSAGE') {
           const room = this.rooms.get(event.param1)
           if (!room?.opened || room.memo || room.lineNotices || event.param2 === this.me) return
@@ -175,7 +328,7 @@ export class Session {
           // when a linked device cannot fetch historic read ranges.
           if (room.id.startsWith('u') && event.param2 === room.id && event.param3) {
             const item = room.messages.get(String(event.param3))?.item
-            if (recordReads(room, item, 1)) this.revision++
+            if (recordReads(room, item, 1)) this.changed()
           }
           // A group may produce several events at once. Request the actual
           // ranges rather than incrementing a counter for duplicate events.
@@ -202,6 +355,118 @@ export class Session {
     if (!this.marker) await this.list()
     if (!this.checkTimer) this.scheduleCheck(60000)
   }
+  // Transient presence belongs to the live room only, never history or unread counts.
+  typingEvent(event) {
+    if (this.phase !== 'ready' || this.mode !== 'chats') return
+    const params = [event.param1, event.param2, event.param3].filter((v) => typeof v === 'string')
+    const group = params.find((v) => v.startsWith('c'))
+    const sender = params.find((v) => v.startsWith('u'))
+    const room = this.rooms.get(group || sender)
+    if (
+      !room ||
+      !sender ||
+      sender === this.me ||
+      room.memo ||
+      room.lineNotices ||
+      room.bot ||
+      room.hidden
+    )
+      return
+    const time = Number(event.createdTime)
+    if (time > 0 && time < Date.now() - 7000) return
+    const stop =
+      event.isTyping === false || params.some((v) => ['0', 'false', 'STOP', 'PAUSED'].includes(v))
+    if (stop) return this.stopTyping(room, sender)
+    room.typing ??= new Map()
+    clearTimeout(room.typing.get(sender))
+    const timer = setTimeout(() => this.stopTyping(room, sender), 6000)
+    timer.unref()
+    if (!room.typing.has(sender)) this.revision++
+    room.typing.set(sender, timer)
+  }
+  stopTyping(room, sender) {
+    if (!room.typing?.has(sender)) return
+    clearTimeout(room.typing.get(sender))
+    room.typing.delete(sender)
+    this.revision++
+  }
+  typingLabel(room) {
+    if (!room.typing?.size) return
+    if (!room.id.startsWith('c')) return 'Typing…'
+    const names = [...room.typing.keys()].map((sender) => this.names.get(sender) || 'Someone')
+    if (names.length === 1) return names[0] + ' is typing…'
+    if (names.length === 2 && !names.includes('Someone')) return names.join(' and ') + ' are typing…'
+    return names.length + ' people are typing…'
+  }
+  setDraft(id, text, reply) {
+    if (typeof text !== 'string' || text.length > 5000 || !this.rooms.has(id)) throw Error()
+    if (reply && !this.rooms.get(id)?.messages.has(reply)) reply = undefined
+    if (text || reply) this.drafts.set(id, { text, reply })
+    else this.drafts.delete(id)
+    this.changed()
+  }
+  changed() {
+    this.revision++
+    if (!this.cache || this.cacheTimer || this.phase !== 'ready' || this.cacheReadFailed) return
+    this.cacheTimer = setTimeout(() => {
+      this.cacheTimer = undefined
+      void this.persist()
+    }, 650)
+    this.cacheTimer.unref()
+  }
+  async persist() {
+    if (!this.cache || this.cacheReadFailed || !this.saved) return
+    const previous = this.cacheFailed
+    try {
+      await this.cache.save(this)
+      this.cacheFailed = false
+    } catch {
+      this.cacheFailed = true
+    }
+    if (this.cacheFailed !== previous) this.revision++
+  }
+  async fillHistory() {
+    if (this.historyPaused || this.filling || this.phase !== 'ready' || this.mode !== 'chats') return
+    this.filling = true
+    try {
+      for (const room of [...this.rooms.values()].sort((a, b) => b.time - a.time)) {
+        if (this.controller.signal.aborted || this.phase !== 'ready') break
+        if (
+          !room.chat ||
+          room.opened ||
+          room.hidden ||
+          room.lineNotices ||
+          room.bot ||
+          this.excluded(room) ||
+          this.triedHistory.has(room.id) ||
+          (!room.time && !room.unread) ||
+          (room.id.startsWith('u') && !room.memo && room.name === room.id)
+        )
+          continue
+        const last = latest(room)
+        if (!room.needsPage && last && !last.unavailable && deliveredKey(room, last) === last.key)
+          continue
+        this.triedHistory.add(room.id)
+        try {
+          await this.history(room.id, true)
+          this.historyFailures = 0
+        } catch (err) {
+          if (
+            ['EXCESSIVE_ACCESS', 'ABUSE_BLOCK'].includes(err?.data?.code) ||
+            ++this.historyFailures >= 3
+          ) {
+            this.historyPaused = true
+            break
+          }
+        }
+        await delay(900, undefined, { signal: this.controller.signal })
+      }
+    } catch {
+      /* shutdown */
+    } finally {
+      this.filling = false
+    }
+  }
   scheduleCheck(delay) {
     if (this.mode !== 'chats' || this.controller.signal.aborted) return
     clearTimeout(this.checkTimer)
@@ -221,16 +486,31 @@ export class Session {
   publishUnread() {
     if (!this.onUnread) return
     let total = 0
-    for (const room of this.rooms.values()) {
-      if (room.chat && !room.memo && !this.excluded(room) && room.unread > 0) total += room.unread
+    for (const [id, keys] of this.badges) {
+      const room = this.rooms.get(id)
+      if (!room?.chat || this.excluded(room) || !room.unread) this.badges.delete(id)
+      else total += Math.min(keys.size, room.unread)
     }
     if (this.unreadTotal === total) return
     this.unreadTotal = total
     this.onUnread(total)
   }
-  setForeground(id) {
+  setForeground(id, focused = !!id) {
     this.foreground = id
+    this.focused = focused
+    if (focused) {
+      this.badges.clear()
+      this.publishUnread()
+    }
     this.focusUntil = Date.now() + 2500
+  }
+  incoming(room, item) {
+    if (!item.mine && item.time >= this.started && !room.memo && !this.excluded(room) && !this.focused) {
+      if (!this.badges.has(room.id)) this.badges.set(room.id, new Set())
+      this.badges.get(room.id).add(item.key)
+      this.publishUnread()
+      this.alert(room, item)
+    }
   }
   alert(room, item) {
     if (
@@ -297,9 +577,20 @@ export class Session {
       this.issues = ['directory']
     } finally {
       this.syncing = false
-      this.revision++
+      this.changed()
+      if (!chatsOnly && this.cacheDir && this.synced && !this.issues?.includes('chats'))
+        void this.fillHistory()
       this.publishUnread()
     }
+  }
+  groupFaces(room) {
+    if (room.photo || !room.id.startsWith('c')) return
+    const members = room.members || [...room.messages.values()].map((e) => e.item.sender)
+    return [...new Set(members)]
+      .filter((id) => id && id !== this.me)
+      .map((id) => this.photos.get(id))
+      .filter(Boolean)
+      .slice(0, 2)
   }
   async resolveSenders(id) {
     if (this.senderLookup || this.controller.signal.aborted) return
@@ -307,6 +598,7 @@ export class Session {
       ...new Set(
         [...this.rooms.get(id).messages.values()]
           .map((m) => m.item.sender)
+          .concat([...(this.rooms.get(id).readers?.keys() || [])].slice(0, 50))
           .filter((id) => id && !this.names.has(id)),
       ),
     ]
@@ -328,7 +620,18 @@ export class Session {
       this.senderLookup = false
     }
   }
-  accept(raw, live = false, expected) {
+  acceptPreview(room, raw) {
+    const previous = latest(room)
+    this.accept(raw, false, room.id)
+    const item = room.messages.get(String(raw.id))?.item
+    // A single directory preview can skip messages received while we were offline.
+    if (item && (!previous || compareMessages(item, previous) > 0)) {
+      room.needsPage = item.key
+      this.triedHistory.delete(room.id)
+    }
+    return item
+  }
+  accept(raw, live = false, expected, start = this.revision) {
     if (this.controller.signal.aborted) return
     const mine = raw.from === this.me
     const id = messageRoom(raw, this.me, expected)
@@ -345,6 +648,7 @@ export class Session {
     const unknown = !this.rooms.has(id)
     const room = this.room(id)
     if (room.lineNotices) return
+    if (live) this.stopTyping(room, raw.from)
     if (!expected || live || this.mode === 'private') {
       room.chat = true
       room.changed = this.revision + 1
@@ -352,12 +656,19 @@ export class Session {
     if (unknown && live) this.scheduleSync()
     const key = String(raw.id)
     const old = room.messages.get(key)
+    if ((raw.unavailable || (!raw.text && old?.item.kind === 'text')) && old && !old.item.unavailable)
+      return
     const meta = raw.contentMetadata || {}
     const body = raw.text || noticeText(meta)
     const kind = types[raw.contentType] || (body ? 'text' : old?.item.kind || 'unsupported')
     const item = {
       key,
       mine,
+      reply:
+        raw.relatedMessageId &&
+        (!raw.messageRelationType || ['REPLY', 3].includes(raw.messageRelationType))
+          ? String(raw.relatedMessageId)
+          : old?.item.reply,
       sticker: kind === 'sticker' ? stickerFrom(meta) || old?.item.sticker : undefined,
       emoji: kind === 'text' ? inlineEmoji(meta.REPLACE, body) || old?.item.emoji : undefined,
       unavailable: !!raw.unavailable || (kind === 'text' && !body && !old?.item.text),
@@ -378,7 +689,12 @@ export class Session {
     }
     recordReads(room, item, old?.item.readCount)
     recordReads(room, item, raw.readCount)
-    room.messages.set(key, { item, raw })
+    const entry = old || {}
+    entry.item = item
+    entry.raw = raw
+    mergeReactions(entry, raw.reactions, start)
+    item.reactions = summarize(entry.reactions, this.me)
+    room.messages.set(key, entry)
     if (room.messages.size > 150) {
       const oldest = [...room.messages.values()].sort((a, b) => a.item.time - b.item.time)[0]
       room.messages.delete(oldest.item.key)
@@ -387,13 +703,12 @@ export class Session {
     if (live) this.pushInterrupted = false
     if (live && !old && !mine) {
       room.unread = (room.unread || 0) + 1
-      this.publishUnread()
-      this.alert(room, item)
+      this.incoming(room, item)
     }
     room.time = Math.max(room.time, item.time)
-    this.revision++
+    this.changed()
   }
-  async historyRows(rows, id) {
+  async historyRows(rows, id, start) {
     for (const row of rows) {
       try {
         await this.client.base.e2ee.decryptE2EEMessage(row)
@@ -401,12 +716,28 @@ export class Session {
         row.unavailable = true
         row.text = 'Unable to decrypt this message'
       }
-      this.accept(row, false, id)
+      this.accept(row, false, id, start)
     }
   }
-  async history(id) {
+  async history(id, background = false) {
     const room = this.rooms.get(id)
     if (!room || room.lineNotices) throw Error()
+    room.loading ??= this.fetchHistory(room).finally(() => {
+      room.loading = undefined
+    })
+    const rows = await room.loading
+    if (!background && !this.controller.signal.aborted) {
+      room.opened = true
+      void refreshReads(this, room)
+      if (id.startsWith('c')) void this.resolveSenders(id)
+    }
+    return rows
+  }
+  async fetchHistory({ id }) {
+    const room = this.rooms.get(id)
+    if (!room || room.lineNotices) throw Error()
+    const start = this.revision
+    const pendingPreview = room.needsPage
     const talk = this.client.base.talk
     const request = { messageBoxId: id, messagesCount: 40 }
     const endMessageId = room.cursor
@@ -416,7 +747,7 @@ export class Session {
     try {
       rows = forChat(await talk.getRecentMessagesV2(request))
     } catch (error) {
-      if (!hasCursor) throw error
+      if (!hasCursor || ['EXCESSIVE_ACCESS', 'ABUSE_BLOCK'].includes(error?.data?.code)) throw error
     }
     if (!rows.length && hasCursor) {
       rows = forChat(
@@ -431,12 +762,69 @@ export class Session {
       rows = forChat(await noticeBox(this, room).catch(() => []))
     }
     if (this.rooms.get(id) !== room || this.controller.signal.aborted) throw Error()
-    await this.historyRows(rows, id)
-    room.opened = true
-    void refreshReads(this, room)
+    await this.historyRows(rows, id, start)
+    if (rows.length && room.needsPage === pendingPreview) room.needsPage = undefined
     if (emptyDirect) this.revision++
-    if (id.startsWith('c') && this.rooms.has(id)) void this.resolveSenders(id)
     return rows.map((row) => ({ key: String(row.id), text: row.text }))
+  }
+  async refreshReactions(room) {
+    if (this.phase !== 'ready' || this.mode !== 'chats' || room.memo || room.lineNotices) return
+    const start = this.revision
+    try {
+      const rows = await this.client.base.talk.getRecentMessagesV2({
+        messageBoxId: room.id,
+        messagesCount: 40,
+      })
+      if (this.controller.signal.aborted || this.rooms.get(room.id) !== room) return
+      for (const raw of rows || []) {
+        const entry = room.messages.get(String(raw.id))
+        if (!entry || messageRoom(raw, this.me, room.id) !== room.id) continue
+        this.updateReactions(entry, raw.reactions ?? [], start)
+      }
+    } catch {
+      /* A later history refresh reconciles missed changes. */
+    }
+  }
+  updateReactions(entry, rows, start = this.revision) {
+    if (!mergeReactions(entry, rows, start)) return
+    const next = summarize(rows, this.me)
+    if (JSON.stringify(next) !== JSON.stringify(entry.item.reactions)) {
+      entry.item.reactions = next
+      this.changed()
+    }
+  }
+  async react(id, key, type) {
+    const room = this.rooms.get(id)
+    const entry = room?.messages.get(key)
+    if (
+      this.mode !== 'chats' ||
+      this.phase !== 'ready' ||
+      !room?.opened ||
+      !entry ||
+      entry.reacting ||
+      !canReact(room, entry.item) ||
+      !(type === null || reactions.some(([name]) => name === type))
+    )
+      throw Error()
+    const mine = entry.item.reactions.find((row) => row.mine)?.type
+    if ((type === null && !mine) || type === mine) return
+    const base = this.client.base
+    entry.reacting = true
+    try {
+      const reqSeq = await base.getReqseq()
+      if (this.phase !== 'ready' || room.messages.get(key) !== entry || this.rooms.get(id) !== room)
+        throw Error()
+      const messageId = BigInt(key)
+      if (type === null) await base.talk.cancelReaction({ cancelReactionRequest: { reqSeq, messageId } })
+      else await base.talk.react({ id: messageId, reaction: type, reqSeq })
+    } finally {
+      entry.reacting = false
+    }
+    if (this.controller.signal.aborted || this.rooms.get(id) !== room) return
+    const rows = (entry.reactions || []).filter((row) => (row?.fromUserMid ?? row?.[1]) !== this.me)
+    if (type) rows.push({ fromUserMid: this.me, reactionType: { predefinedReactionType: type } })
+    this.updateReactions(entry, rows)
+    entry.reacted = this.revision
   }
   async setMuted(id, muted) {
     const room = this.rooms.get(id)
@@ -535,14 +923,34 @@ export class Session {
             author: this.names.get(item.sender) || 'Member · ' + item.sender.slice(-5),
           }
         : item
-    const sorted = (room) =>
-      [...room.messages.values()].map((m) => describe(m.item)).sort(compareMessages)
+    const sorted = (room) => {
+      const messages = [...room.messages.values()]
+        .map((m) => ({ ...describe(m.item) }))
+        .sort(compareMessages)
+      if (!room.memo && id.startsWith('u')) {
+        const last = messages.findLast((item) => item.mine && item.readCount)
+        if (last) last.readers = [{ name: room.name, photo: room.photo }]
+      } else if (room.readers) {
+        const byKey = new Map(messages.map((item) => [item.key, item]))
+        for (const [mid, key] of room.readers) {
+          const item = byKey.get(key)
+          if (item?.mine && mid !== this.me)
+            (item.readers ??= []).push({
+              name: this.names.get(mid) || 'Group member',
+              photo: this.photos.get(mid),
+            })
+        }
+      }
+      return messages
+    }
     const current = rooms.find((room) => room.id === id)
     return {
       mode: this.mode,
       phase: this.phase,
       pin: this.pin,
       error: this.error,
+      saveFailed: this.saveFailed,
+      cacheFailed: this.cacheFailed,
       marker: this.marker,
       revision: this.revision,
       profile: this.client?.base.profile.displayName,
@@ -554,8 +962,13 @@ export class Session {
       issues: this.issues,
       rooms: rooms.map((r) => ({
         id: r.id,
+        draft: this.drafts.get(r.id),
+        faces: this.groupFaces(r),
+        typing: this.typingLabel(r),
+        lastActive: r.lastActive,
         name: r.name,
         memo: r.memo,
+        bot: r.bot,
         photo: r.photo,
         chat: r.chat,
         friend: r.friend && !r.hidden,
@@ -564,13 +977,23 @@ export class Session {
         unread: r.unread,
         muted: !!r.muted,
         time: r.time,
-        last: describe(latest(r)),
+        last: describe(preview(r)),
+        latestKey: latest(r)?.key,
       })),
       phoneNotice: !!(current?.opened && phoneNotice(current)),
       messages: current ? sorted(current) : [],
     }
   }
-  async send(id, { text, file, preview, durationMs, asFile, stickerId, emojiId }) {
+  async send(id, { text, file, preview, durationMs, asFile, stickerId, emojiId, reply }) {
+    if (
+      reply &&
+      (this.mode !== 'chats' ||
+        !this.rooms.get(id)?.messages.has(reply) ||
+        file ||
+        typeof reply !== 'string')
+    )
+      throw Error()
+    const relation = reply ? { relatedMessageId: reply } : {}
     if (
       !this.rooms.has(id) ||
       this.rooms.get(id).lineNotices ||
@@ -589,7 +1012,7 @@ export class Session {
       } else {
         payload = { contentType: 'NONE', ...lineEmojiMetadata(emojiId), e2ee: true }
       }
-      const sent = await talk.sendMessage({ to: id, ...payload })
+      const sent = await talk.sendMessage({ to: id, ...payload, ...relation })
       raw = {
         ...sent,
         contentType: payload.contentType,
@@ -608,10 +1031,10 @@ export class Session {
       })
     } else {
       if (!text?.trim() || text.length > 5000) throw Error()
-      raw = await talk.sendMessage({ to: id, text, e2ee: true })
+      raw = await talk.sendMessage({ to: id, text, e2ee: true, ...relation })
     }
     if (!raw?.id) throw Error()
-    this.accept({ ...raw, from: this.me, to: id, text, filename: file?.name })
+    this.accept({ ...raw, ...relation, from: this.me, to: id, text, filename: file?.name })
     return String(raw.id)
   }
   async download(id, key) {
@@ -627,13 +1050,48 @@ export class Session {
     if (!data || data.size > limit) throw Error()
     return new File([data], data.name || item.name || item.kind, { type: data.type })
   }
-  async close() {
+  async close(logout = false) {
+    const before = this.phase
+    this.phase = 'closing'
+    const onChange = this.storage?.changed
+    if (onChange) {
+      this.client?.base.off?.('update:authtoken', onChange)
+      this.storage.changed = undefined
+    }
+    clearTimeout(this.saveTimer)
+    clearTimeout(this.cacheTimer)
+    await this.saving
+    if (this.vault && logout) {
+      try {
+        await this.vault('clear')
+      } catch {
+        if (onChange) {
+          this.storage.changed = onChange
+          this.client.base.on?.('update:authtoken', onChange)
+        }
+        this.phase = before
+        this.saveFailed = true
+        this.revision++
+        throw Error('Could not clear session')
+      }
+    } else if (this.vault && this.client && before === 'ready') {
+      await this.saveSession()
+    }
+    if (logout && this.cacheDir) {
+      const cache = this.cache || new HistoryCache(this.cacheDir, this.me || '')
+      await cache.clear().catch(() => {})
+    } else await this.persist()
+    this.drafts.clear()
     clearTimeout(this.syncTimer)
     clearTimeout(this.checkTimer)
     this.controller.abort()
-    for (const room of this.rooms.values()) clearTimeout(room.receiptTimer)
+    for (const room of this.rooms.values()) {
+      clearTimeout(room.receiptTimer)
+      clearTimeout(room.reactionTimer)
+      for (const timer of room.typing?.values() || []) clearTimeout(timer)
+    }
     try {
-      await this.client?.base.auth.logoutZ()
+      if (logout || !this.saved) await this.client?.base.auth.logoutZ()
     } finally {
       this.rooms.clear()
       this.publishUnread()

@@ -1,3 +1,5 @@
+import { links } from './links.js'
+import { reactions, canReact } from './reactions.js'
 import { emojiProduct, packs, stickers } from './expressions.js'
 import { setupSpelling } from './spelling.js'
 // Suppress Chromium's menu throughout the app, including inputs and media.
@@ -104,7 +106,10 @@ function avatar(room) {
   if (memo) node.append(icon('bookmark'))
   else if (room.id.startsWith('c')) node.append(icon('group'))
   else node.textContent = Array.from(room.name || '?')[0]
-  if (!memo) photo(node, room.photo)
+  if (!memo && !room.photo && room.faces?.length >= 2) {
+    node.classList.add('combined')
+    for (const face of room.faces) photo(node, face)
+  } else if (!memo) photo(node, room.photo || room.faces?.[0])
   return node
 }
 let historyReady = false
@@ -128,7 +133,15 @@ async function markVisible() {
     return
   const room = state.rooms.find((r) => r.id === id)
   const last = room?.last
-  if (!room?.unread || room.memo || !last || last.unavailable || last.key === failedRead) return
+  if (
+    last?.key !== room?.latestKey ||
+    !room?.unread ||
+    room.memo ||
+    !last ||
+    last.unavailable ||
+    last.key === failedRead
+  )
+    return
   const row = $('message-' + last.key)
   if (!row || row.getBoundingClientRect().top >= area.getBoundingClientRect().bottom) return
   reading.add(id)
@@ -145,8 +158,7 @@ async function markVisible() {
     }
   } finally {
     reading.delete(id)
-    if (current === id && state.rooms.find((r) => r.id === id)?.last?.key !== last.key)
-      void markVisible()
+    if (current === id && state.rooms.find((r) => r.id === id)?.last?.key !== last.key) void markVisible()
   }
 }
 window.addEventListener('focus', markVisible)
@@ -226,7 +238,9 @@ function sidebar() {
     if (view === 'chats') {
       const preview = r.last?.text || labels[r.last?.kind] || ''
       const author = r.last?.author ? r.last.author + ' · ' : ''
-      summary.append(el('small', '', author + preview))
+      const draft = (drafts.get(r.id) ?? r.draft)?.text
+      const subtitle = draft && current !== r.id ? 'Draft · ' + draft : author + preview
+      summary.append(el('small', r.typing ? 'typing' : '', r.typing || subtitle))
       if (r.time) {
         const d = new Date(r.time)
         info.append(
@@ -271,6 +285,7 @@ function sidebar() {
   $('rooms').scrollTop = top
 }
 function clearTimeline() {
+  $('reactionMenu').hidePopover()
   preload.disconnect()
   for (const url of temporary.values()) URL.revokeObjectURL(url)
   temporary.clear()
@@ -291,26 +306,69 @@ function resetChat() {
   stage(null)
   status()
 }
-let saveTimer
-function saveView() {
+let saveTimer, reply
+const drafts = new Map()
+function replySummary(m, room) {
+  if (!m) return 'Earlier message'
+  const author = m.mine ? 'You' : m.author || room.name
+  return author + ' · ' + (m.text || m.name || labels[m.kind] || 'Message').slice(0, 120)
+}
+function showReply() {
+  $('reply').hidden = !reply
+  if (!reply) return
+  const room = state.rooms.find((r) => r.id === current)
+  const original = state.messages.find((m) => m.key === reply)
+  $('reply').querySelector('span').textContent = replySummary(original, room)
+}
+$('cancelReply').onclick = () => {
+  reply = undefined
+  showReply()
+  saveView()
+  $('text').focus()
+}
+function saveView(deselect = false) {
   clearTimeout(saveTimer)
-  if (current) void request('view', { id: current, text: $('text').value }).catch(() => {})
+  if (current) {
+    const draft = { text: $('text').value, reply }
+    drafts.set(current, draft)
+    void request('view', { id: current, ...draft, deselect }).catch(() => {})
+  }
 }
 $('text').addEventListener('input', () => {
   clearTimeout(saveTimer)
-  saveTimer = setTimeout(saveView, 200)
+  saveTimer = setTimeout(saveView, 120)
 })
-window.addEventListener('pagehide', saveView)
-async function select(id, draft = '') {
+window.addEventListener('pagehide', () => saveView())
+function closeChat() {
+  if (!current || busy) return
+  saveView(true)
+  current = ''
+  resume = { deselect: true }
+  reply = undefined
+  resetChat()
+  version = -1
+  sidebar()
+  conversation()
+  $('filter').focus()
+  void tick()
+}
+$('closeChat').onclick = closeChat
+async function select(id, saved) {
   if (busy) return
   if (id === current) return refresh()
+  saveView()
+  resume = undefined
   current = id
   resetChat()
-  $('text').value = draft
+  const draft = saved ?? drafts.get(id) ?? state.rooms.find((r) => r.id === id)?.draft
+  $('text').value = draft?.text || ''
+  reply = draft?.reply
+  $('reply').hidden = true
   checkDraft()
   saveView()
   version = -1
   sidebar()
+  updatePresence(state.rooms.find((r) => r.id === id))
   $('title').textContent = state.rooms.find((r) => r.id === id)?.name || ''
   $('empty').hidden = true
   $('messages').hidden = false
@@ -374,6 +432,7 @@ function attachment(m) {
           const url = URL.createObjectURL(file)
           temporary.set(m.key, url)
           label.textContent = file.name + ' · ' + Math.ceil(file.size / 1024) + ' KB'
+          if (preview) button.hidden = true
           if (m.kind === 'image') {
             const img = el('img')
             img.alt = file.name
@@ -391,7 +450,28 @@ function attachment(m) {
             img.src = url
           } else if (m.kind === 'video') {
             const video = el('video')
-            video.controls = true
+            const play = el('button', 'videoPlay', '▶')
+            play.title = 'Play video'
+            play.setAttribute('aria-label', play.title)
+            play.onclick = () =>
+              video
+                .play()
+                .catch(() => status('Video playback unavailable. Right-click to download.', true))
+            video.onplay = () => {
+              play.hidden = true
+              video.controls = true
+            }
+            video.onended = () => {
+              play.hidden = false
+              video.controls = false
+            }
+            video.onpause = () => {
+              play.hidden = false
+            }
+            video.onclick = () => {
+              if (!video.controls) play.click()
+            }
+            box.append(play)
             video.preload = 'metadata'
             video.src = url
             box.prepend(video)
@@ -401,11 +481,12 @@ function attachment(m) {
         .catch(() => {
           cached = null
           box.classList.remove('pending')
+          button.hidden = false
           label.textContent = 'Download unavailable · Retry'
         })
     return cached
   }
-  button.onclick = async () => {
+  box.download = button.onclick = async () => {
     const data = await load()
     if (data) {
       const a = el('a')
@@ -415,6 +496,8 @@ function attachment(m) {
     }
   }
   if (preview && m.size <= 25 * 1024 * 1024) {
+    button.hidden = true
+    box.classList.add('visual')
     box.classList.add('pending')
     box.loadPreview = load
     preload.observe(box)
@@ -445,18 +528,154 @@ async function changeMute(room) {
     $('muteChat').disabled = false
   }
 }
+function chooseReaction(row, anchor, actions = false) {
+  const menu = $('reactionMenu')
+  const { id, message } = row.reactionTarget
+  if (current !== id || !row.isConnected || (!actions && !row.reactable)) return
+  const mine = message.reactions.find((r) => r.mine)?.type
+  menu.replaceChildren()
+  async function send(type) {
+    menu.hidePopover()
+    if (current !== id || !row.isConnected || row.pending) return
+    row.pending = true
+    try {
+      await request('react', { id, key: message.key, type })
+      await tick()
+    } catch {
+      if (current === id)
+        status('LINE could not update this reaction. Refresh the chat and try again.', true)
+    } finally {
+      row.pending = false
+    }
+  }
+  if (row.reactable)
+    for (const [type, emoji, name] of reactions) {
+      const button = el('button', '', emoji)
+      button.title = mine === type ? 'Remove reaction' : name
+      button.setAttribute('aria-label', button.title)
+      button.setAttribute('aria-pressed', String(mine === type))
+      button.onclick = () => send(type === mine ? null : type)
+      menu.append(button)
+    }
+  menu.classList.toggle('actions', actions)
+  function option(title, fn) {
+    const button = el('button', 'messageAction', title)
+    button.onclick = () => {
+      menu.hidePopover()
+      if (current === id && row.isConnected) fn()
+    }
+    menu.append(button)
+  }
+  if (mine && !reactions.some(([name]) => name === mine)) option('Remove reaction', () => send(null))
+  if (actions) {
+    if (state.mode === 'chats')
+      option('Reply', () => {
+        if (staged || busy) return status('Remove the attachment before replying.', true)
+        reply = message.key
+        showReply()
+        saveView()
+        $('text').focus()
+      })
+    const media = row.querySelector('.media')
+    if (media) option('Download', () => media.download())
+    if (message.text)
+      option('Copy text', () =>
+        navigator.clipboard.writeText(message.text).catch(() => status('Could not copy text.', true)),
+      )
+  }
+  if (!menu.childElementCount) return
+  menu.showPopover()
+  const rect = anchor.getBoundingClientRect()
+  menu.style.left =
+    Math.max(
+      6,
+      Math.min(rect.left + (rect.width - menu.offsetWidth) / 2, innerWidth - menu.offsetWidth - 6),
+    ) + 'px'
+  menu.style.top =
+    Math.min(
+      innerHeight - menu.offsetHeight - 6,
+      rect.top > menu.offsetHeight + 10 ? rect.top - menu.offsetHeight - 5 : rect.bottom + 5,
+    ) + 'px'
+  const selected = menu.querySelector('[aria-pressed=true]') || menu.firstElementChild
+  selected.focus({ preventScroll: true })
+}
+function renderReactions(row, room, message) {
+  const bar = row.querySelector('.reactionBar')
+  const toggle = row.querySelector('.reactBtn')
+  row.reactionTarget = { id: room.id, message }
+  row.reactable = state.mode === 'chats' && canReact(room, message)
+  toggle.hidden = !row.reactable
+  const signature = JSON.stringify([row.reactable, message.reactions])
+  if (bar.dataset.signature === signature) return
+  bar.dataset.signature = signature
+  bar.replaceChildren()
+  for (const { type, count, mine } of message.reactions) {
+    const standard = reactions.find(([key]) => key === type)
+    const [, product, emojiId] = type.split(':')
+    const emoji = standard?.[1] || (type.startsWith('unicode:') ? product : '☺')
+    const name = standard?.[2] || (type === 'other' ? 'Other reaction' : 'Emoji')
+    const chip = el('button', 'reactionChip')
+    if (type.startsWith('line:')) chip.append(lineImage(product, emojiId, '☺'))
+    else chip.append(emoji)
+    if (count > 1) chip.append(' ' + count)
+    chip.setAttribute('aria-pressed', String(mine))
+    chip.title = name + ' · ' + count + (mine ? ' · You reacted' : '')
+    chip.setAttribute('aria-label', chip.title)
+    chip.disabled = !row.reactable
+    chip.onclick = () => chooseReaction(row, chip)
+    bar.append(chip)
+  }
+}
+function renderReaders(row, m) {
+  const bar = row.querySelector('.readerBar')
+  const signature = JSON.stringify(m.readers || [])
+  if (bar.dataset.signature === signature) return
+  bar.dataset.signature = signature
+  bar.replaceChildren()
+  for (const person of (m.readers || []).slice(0, 5)) {
+    const face = el('span', 'reader', Array.from(person.name)[0])
+    face.title = 'Read by ' + person.name
+    face.setAttribute('aria-label', face.title)
+    photo(face, person.photo)
+    bar.append(face)
+  }
+  if (m.readers?.length > 5) bar.append('+' + (m.readers.length - 5))
+}
+function updatePresence(room) {
+  let text = room?.typing
+  if (!text && room?.lastActive && !room.memo && room.id.startsWith('u')) {
+    const minutes = Math.floor((Date.now() - room.lastActive) / 60000)
+    if (minutes >= 0)
+      text =
+        minutes === 0
+          ? 'Active just now'
+          : 'Active ' +
+            (minutes < 60
+              ? minutes + 'm'
+              : minutes < 1440
+                ? Math.floor(minutes / 60) + 'h'
+                : Math.floor(minutes / 1440) + 'd') +
+            ' ago'
+  }
+  const label = $('presence')
+  label.classList.toggle('typing', !!room?.typing)
+  label.hidden = !text
+  if (label.textContent !== (text || '')) label.textContent = text || ''
+}
+setInterval(() => updatePresence(state?.rooms?.find((r) => r.id === current)), 30000)
 function conversation() {
   const room = state.rooms.find((r) => r.id === current)
   const header = $('chatPhoto')
-  if (room && header.dataset.key !== room.id + (room.photo || '')) {
-    header.dataset.key = room.id + (room.photo || '')
+  if (room && header.dataset.key !== room.id + (room.photo || room.faces?.join() || '')) {
+    header.dataset.key = room.id + (room.photo || room.faces?.join() || '')
     header.replaceChildren(avatar(room))
   }
   header.hidden = !room
+  updatePresence(room)
   $('title').textContent = room?.name || (state.marker ? 'Keep Memo' : 'Chats')
   $('pair').hidden = !state.marker
   $('marker').textContent = state.marker || ''
-  for (const id of ['find', 'refresh', 'compose', 'messages']) $(id).hidden = !room
+  for (const id of ['find', 'refresh', 'closeChat', 'compose', 'messages']) $(id).hidden = !room
   const mute = $('muteChat')
   mute.hidden = !room || room.memo || state.mode !== 'chats'
   if (!mute.hidden) {
@@ -467,6 +686,7 @@ function conversation() {
   }
   $('empty').hidden = !!room || !!state.marker
   if (!room) return
+  showReply()
   $('phoneNotice').hidden = !state.phoneNotice
   if (state.phoneNotice) {
     const date = room.time
@@ -487,8 +707,7 @@ function conversation() {
     cursor = node.nextElementSibling
   }
   for (const m of state.messages) {
-    if (filter && !(m.text + ' ' + m.name + ' ' + labels[m.kind]).toLowerCase().includes(filter))
-      continue
+    if (filter && !(m.text + ' ' + m.name + ' ' + labels[m.kind]).toLowerCase().includes(filter)) continue
     const stamp = new Date(m.time).toDateString()
     if (day !== stamp) {
       const key = 'day-' + stamp
@@ -503,7 +722,22 @@ function conversation() {
     const key = 'message-' + m.key
     keep.add(key)
     const previous = $(key)
-    const signature = JSON.stringify([m.text, m.author, m.kind, m.photo, m.sticker, m.emoji, room.photo])
+    const quote = m.reply
+      ? replySummary(
+          state.messages.find((entry) => entry.key === m.reply),
+          room,
+        )
+      : ''
+    const signature = JSON.stringify([
+      quote,
+      m.text,
+      m.author,
+      m.kind,
+      m.photo,
+      m.sticker,
+      m.emoji,
+      room.photo,
+    ])
     if (previous && previous.signature !== signature) {
       if (cursor === previous) cursor = previous.nextElementSibling
       removeRow(previous)
@@ -518,6 +752,8 @@ function conversation() {
       // Updating a receipt must not restart a video or reload an attachment.
       const receipt = $(key).querySelector('.receipt')
       if (receipt && receipt.textContent !== read) receipt.textContent = read
+      renderReactions($(key), room, m)
+      renderReaders($(key), m)
       place($(key))
       continue
     }
@@ -531,17 +767,31 @@ function conversation() {
         : ['text', 'unsupported', 'sticker'].includes(m.kind)
           ? textBubble(m)
           : attachment(m)
-    if (m.author) {
-      const group = el('div', 'groupMessage')
-      group.append(el('b', '', m.author), content)
-      row.append(group)
-    } else row.append(content)
+    const stack = el('div', m.author ? 'messageStack groupMessage' : 'messageStack')
+    if (m.author) stack.append(el('b', '', m.author))
+    if (quote) {
+      const target = el('button', 'quoted', quote)
+      target.title = quote
+      target.onclick = () => $('message-' + m.reply)?.scrollIntoView({ block: 'center' })
+      stack.append(target)
+    }
+    stack.append(content, el('div', 'reactionBar'), el('div', 'readerBar'))
+    row.append(stack)
     const time = el('time', '', clock(m.time))
     if (m.mine && !room.memo) {
       const details = el('div', 'messageMeta')
       details.append(el('span', 'receipt', read), time)
       row.append(details)
     } else row.append(time)
+    const react = el('button', 'reactBtn')
+    react.title = 'React to message'
+    react.setAttribute('aria-label', react.title)
+    react.append(icon('smile-icon'))
+    react.onclick = () => chooseReaction(row, react)
+    stack.oncontextmenu = () => chooseReaction(row, content, true)
+    row.append(react)
+    renderReactions(row, room, m)
+    renderReaders(row, m)
     place(row)
   }
   for (const node of [...area.children]) if (!keep.has(node.id)) removeRow(node)
@@ -563,21 +813,29 @@ async function tick() {
       $('query').hidden &&
       !document.querySelector('dialog[open]') &&
       area.scrollHeight - area.scrollTop - area.clientHeight < 90
-    const next = await request('state', { id, revision: version, active })
+    const next = await request('state', {
+      id,
+      revision: version,
+      active,
+      focused: document.hasFocus() && !document.hidden,
+    })
     if (generation !== epoch || id !== current) return
     if (next.unchanged) return
     state = next
+    $('startupLabel').hidden = typeof state.autostart !== 'boolean'
+    if (!$('autostart').disabled) $('autostart').checked = !!state.autostart
     const ready = state.phase === 'ready'
     $('signin').hidden = ready
     $('desktop').hidden = !ready
     $('accountSettings').hidden = !ready
     if (!ready) {
       $('verification').hidden = !state.pin
-      $('credentials').hidden = !!state.pin
+      $('credentials').hidden = !!state.pin || ['restoring', 'paused'].includes(state.phase)
+      $('resumeActions').hidden = state.phase !== 'paused'
       $('pin').textContent = state.pin || ''
       $('credentials').querySelector('button').textContent =
         state.phase === 'login' ? 'Logging in…' : 'Log in'
-      $('error').textContent = state.error || ''
+      $('error').textContent = state.phase === 'restoring' ? 'Restoring session…' : state.error || ''
       for (const node of $('credentials').elements) node.disabled = state.phase !== 'idle'
       return
     }
@@ -587,6 +845,10 @@ async function tick() {
       $('profile').title = state.profile
       photo($('profile'), state.profilePhoto)
     }
+    $('saveWarning').hidden = !state.saveFailed && !state.cacheFailed
+    $('saveWarning').textContent = state.saveFailed
+      ? 'Session save failed. Unlock your keyring before quitting.'
+      : 'Local history is unavailable. Drafts may not persist.'
     $('menuAlerts').classList.toggle('muted', !state.alerts)
     if (!$('notificationSettings').open) $('alertsEnabled').checked = state.alerts
     $('mode').textContent = state.mode === 'private' ? 'Keep Memo only' : 'Live'
@@ -601,10 +863,10 @@ async function tick() {
       sidebar()
       conversation()
     }
-    if (!current && state.rooms.length && !state.syncing) {
+    if (!current && !resume?.deselect && state.rooms.length && !state.syncing) {
       const saved = resume
       resume = undefined
-      if (saved && state.rooms.some((room) => room.id === saved.id)) void select(saved.id, saved.text)
+      if (saved && state.rooms.some((room) => room.id === saved.id)) void select(saved.id, saved)
       else if (state.mode !== 'chats') void select(state.rooms[0].id)
     }
   } catch {
@@ -627,6 +889,7 @@ async function login() {
   await tick()
 }
 function stage(file) {
+  if (file && reply) return status('Cancel the reply before attaching a file.', true)
   if (busy) return
   if (file && (!file.size || file.size > 25 * 1024 * 1024))
     return status('Select a nonempty file up to 25 MiB.', true)
@@ -689,9 +952,12 @@ async function send() {
   sending(true)
   status('Sending…')
   try {
-    if (selection) await request('expression', { id: current, ...selection })
+    if (selection) await request('expression', { id: current, reply, ...selection })
     else if (staged) await upload(staged, $('asFile').checked)
-    else await request('text', { id: current, text })
+    else await request('text', { id: current, text, reply })
+    reply = undefined
+    showReply()
+    if (selection) saveView()
     if (!staged && !selection) {
       $('text').value = ''
       checkDraft()
@@ -719,7 +985,7 @@ async function runCheck() {
   try {
     const text = 'LINE Linux · Keep Memo transfer check'
     status('Checking text…')
-    sent.push({ ...(await request('text', { id: current, text })), text })
+    sent.push({ ...(await request('text', { id: current, text, reply })), text })
     for (const name of ['bars.png', 'motion.mp4', 'check.txt']) {
       status('Sending ' + name + '…')
       const blob = await (await fetch('/' + name)).blob()
@@ -780,15 +1046,41 @@ function lineImage(product, id, alt) {
 function textBubble(m) {
   const bubble = el('div', 'bubble')
   const text = m.text || labels[m.kind]
+  const id = current
+  let card
+  function anchor(target, cls) {
+    const a = el('a', cls, target.display)
+    a.href = target.href
+    a.rel = 'noreferrer noopener'
+    a.title = target.href
+    a.onclick = (event) => {
+      event.preventDefault()
+      request('link', { id, key: m.key, href: target.href }).catch(() =>
+        status('Unable to open link.', true),
+      )
+    }
+    return a
+  }
+  function append(value) {
+    let offset = 0
+    for (const link of links(value)) {
+      bubble.append(value.slice(offset, link.start), anchor(link, 'url'))
+      offset = link.start + link.display.length
+      if (!card) {
+        card = anchor(link, 'linkCard')
+        card.replaceChildren(el('strong', '', link.title), el('small', '', link.host))
+      }
+    }
+    bubble.append(value.slice(offset))
+  }
   let start = 0
   for (const part of m.emoji || []) {
-    bubble.append(
-      text.slice(start, part.start),
-      lineImage(part.product, part.id, text.slice(part.start, part.end)),
-    )
+    append(text.slice(start, part.start))
+    bubble.append(lineImage(part.product, part.id, text.slice(part.start, part.end)))
     start = part.end
   }
-  bubble.append(text.slice(start))
+  append(text.slice(start))
+  if (card) bubble.append(card)
   return bubble
 }
 
@@ -871,7 +1163,13 @@ for (const id of ['line', 'unicode', 'sticker']) $(id + 'Tab').onclick = () => o
 $('closePicker').onclick = closePicker
 $('discard').onclick = () => stage(null)
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closePicker()
+  if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.repeat || !current) return
+  if (document.querySelector('dialog[open], :popover-open')) return
+  if (!$('picker').hidden) closePicker()
+  else if (!$('query').hidden) $('find').click()
+  else if (e.target === $('filter') && $('filter').value) return
+  else closeChat()
+  e.preventDefault()
 })
 document.addEventListener('pointerdown', (e) => {
   if (!e.target.closest('#picker,#smile')) closePicker()
@@ -925,14 +1223,34 @@ $('credentials').onsubmit = (e) => {
   e.preventDefault()
   login()
 }
-$('logoutBtn').onclick = async () => {
+$('autostart').onchange = async () => {
+  const control = $('autostart')
+  control.disabled = true
+  try {
+    await request('autostart', { enabled: control.checked })
+    state.autostart = control.checked
+  } catch {
+    control.checked = !control.checked
+    $('themeError').textContent = 'Could not update startup setting.'
+  } finally {
+    control.disabled = false
+  }
+}
+$('retryLogin').onclick = async () => {
+  await request('retry')
+  await tick()
+}
+$('forget').onclick = $('logoutBtn').onclick = async () => {
   epoch++
   try {
-    await request('logout')
+    const result = await request('logout')
+    if (result.blocked) return alert('Unlock your keyring and retry. Your local session was not cleared.')
+    if (result.remoteFailed || state.phase === 'paused')
+      alert('Saved session cleared. Check linked devices on your phone to confirm remote logout.')
+    location.reload()
   } catch {
-    alert('Could not confirm remote logout. Check linked devices on your phone.')
+    alert('Could not confirm logout. Reopen LINE and check linked devices on your phone.')
   }
-  location.reload()
 }
 $('filter').oninput = sidebar
 $('find').onclick = () => {
@@ -1012,10 +1330,10 @@ document.ondrop = (e) => {
   if (current) stage(e.dataTransfer.files[0])
 }
 window.addEventListener('blur', () => {
-  if (current) void tick()
+  void tick()
 })
 window.addEventListener('focus', () => {
-  if (current) void tick()
+  void tick()
 })
 try {
   if (launchKey) {
