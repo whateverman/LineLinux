@@ -6,7 +6,7 @@ An unofficial LINE desktop client for Linux. Chat with friends and groups, share
 
 > **Independent project.** This client is not affiliated with LY Corporation. It uses an unofficial connection that may stop working or lead to account restrictions. You need an existing LINE account and a phone for verification.
 
-![LINE Linux showing a group conversation and read receipts with sample data](test/receipts.png)
+![LINE Linux in dark mode showing a sample group chat with reactions, a quoted reply and read receipts](test/chat-dark.png)
 
 ## Features
 
